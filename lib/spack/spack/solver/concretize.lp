@@ -393,7 +393,50 @@ error(100, "Package '{0}' needs the deprecated version '{1}', and this is not al
 version_weight(node(ID, Package), Weight)
   :- attr("version", node(ID, Package), Version),
      attr("node", node(ID, Package)),
+     not minimal_version_selection(node(ID, Package)),
      pkg_fact(Package, version_declared(Version, Weight)).
+
+version_weight(node(ID, Package), Weight)
+  :- attr("version", node(ID, Package), Version),
+     attr("node", node(ID, Package)),
+     minimal_version_selection(node(ID, Package)),
+     pkg_fact(Package, version_declared_minimal(Version, Weight)).
+
+%-----------------------------------------------------------------------------
+% Minimal version selection (concretizer:version_selection: minimal)
+%
+% Like Go's MVS, a node is assigned the *oldest* version that satisfies all
+% the version constraints imposed on it, i.e. the maximum of the declared
+% lower bounds. Differences with Go:
+%  - Spack constraints can be arbitrary ranges/lists, not just minima, and
+%    the solver optimizes globally rather than walking the requirement graph.
+%  - Many Spack dependencies declare no lower bound at all. Picking the
+%    oldest known version there would be meaningless, so MVS only applies to
+%    nodes with at least one imposed constraint excluding the oldest version.
+%  - Roots and language runtimes keep the default (newest) preference.
+%-----------------------------------------------------------------------------
+#defined version_selection/1.
+
+% A version constraint has a lower bound if it excludes the oldest possible version
+version_constraint_has_floor(Package, Constraint)
+  :- pkg_fact(Package, version_range(Constraint, _, _)),
+     not pkg_fact(Package, version_range(Constraint, 0, _)).
+
+% A lower bound is imposed on the node by some condition that holds
+% (dependency, requirement, spec literal, ...)
+version_floor_imposed(node(X, Package))
+  :- version_selection("minimal"),
+     impose(ID, PackageNode),
+     imposed_constraint(ID, "node_version_satisfies", Package, Constraint),
+     imposed_nodes(PackageNode, node(X, Package)),
+     version_constraint_has_floor(Package, Constraint).
+
+minimal_version_selection(node(X, Package))
+  :- version_selection("minimal"),
+     attr("node", node(X, Package)),
+     not attr("root", node(X, Package)),
+     not runtime(Package),
+     version_floor_imposed(node(X, Package)).
 
 version_deprecation_penalty(node(ID, Package), Penalty)
   :- pkg_fact(Package, deprecated_version(Version)),

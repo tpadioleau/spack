@@ -1392,6 +1392,11 @@ class SpackSolverSetup:
         # If true, we have to load the code for synthesizing splices
         self.enable_splicing: bool = spack.config.CONFIG.get("concretizer:splice:automatic")
 
+        # Version selection strategy: "newest" (default) or "minimal"
+        self.version_selection: str = spack.config.CONFIG.get(
+            "concretizer:version_selection", "newest"
+        )
+
     def pkg_version_rules(self, pkg: Type[spack.package_base.PackageBase]) -> None:
         """Declares known versions, their origins, and their weights."""
         version_provenance = self.possible_versions[pkg.name]
@@ -1416,6 +1421,21 @@ class SpackSolverSetup:
             for origin in version_provenance[declared_version]:
                 self.gen.fact(
                     fn.pkg_fact(pkg.name, fn.version_origin(declared_version, str(origin)))
+                )
+
+        if self.version_selection == "minimal":
+            # Weights used under minimal version selection: oldest stable versions first.
+            # Explicit preferences from packages.yaml are still honored first.
+            minimal_order = spack.package_base.sort_by_minimal_version(
+                self.possible_versions[pkg.name]
+            )
+            if pkg.name in self.versions_from_yaml:
+                minimal_order = list(
+                    spack.llnl.util.lang.dedupe(self.versions_from_yaml[pkg.name] + minimal_order)
+                )
+            for weight, declared_version in enumerate(minimal_order):
+                self.gen.fact(
+                    fn.pkg_fact(pkg.name, fn.version_declared_minimal(declared_version, weight))
                 )
 
         for v in self.possible_versions[pkg.name]:
@@ -3074,6 +3094,9 @@ class SpackSolverSetup:
         self.validate_and_define_versions_from_requirements(
             allow_deprecated=allow_deprecated, require_checksum=checksummed
         )
+
+        # Version selection strategy (newest vs. minimal)
+        self.gen.fact(fn.version_selection(self.version_selection))
 
         self.gen.h1("Package Constraints")
         for pkg in sorted(self.pkgs):

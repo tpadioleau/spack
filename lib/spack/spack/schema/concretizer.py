@@ -210,6 +210,15 @@ properties: Dict[str, Any] = {
                     },
                 },
             },
+            "version_selection": {
+                "type": "string",
+                "enum": ["newest", "minimal"],
+                "description": "Strategy to select versions of dependencies. 'newest' (default) "
+                "prefers the most recent version allowed by all constraints. 'minimal' prefers "
+                "the oldest version allowed by all constraints for every non-root node that "
+                "has at least one version lower bound imposed on it (similar to Go's minimal "
+                "version selection); nodes without any lower bound still use 'newest'",
+            },
             "static_analysis": {
                 "type": "boolean",
                 "description": "Enable static analysis to reduce concretization time by "
