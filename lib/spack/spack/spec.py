@@ -3363,7 +3363,8 @@ class Spec:
         if self.concrete:
             try:
                 pkg = self.package
-            except spack.repo.UnknownPackageError:
+            except spack.repo.UnknownEntityError:
+                # e.g. the spec's namespace is no longer registered (repo removed with its env)
                 return False
         else:
             try:
