@@ -13,12 +13,14 @@ import spack
 import spack.caches
 import spack.ci
 import spack.config
+import spack.environment as ev
 import spack.llnl.util.filesystem as fs
 import spack.llnl.util.tty as tty
 import spack.repo
 import spack.spec
 import spack.util.executable
 import spack.util.git
+import spack.util.lock
 import spack.util.path
 import spack.util.spack_json as sjson
 import spack.util.spack_yaml
@@ -194,6 +196,24 @@ def setup_parser(subparser: argparse.ArgumentParser):
     refspec.add_argument(
         "--commit", "-c", nargs="?", default=None, help="name of a commit to change to"
     )
+
+    # Garbage collect
+    gc_parser = sp.add_parser(
+        "gc", description=doc_dedented(repo_gc), help=doc_first_line(repo_gc)
+    )
+    gc_parser.add_argument(
+        "-e",
+        "--environment",
+        metavar="ENV",
+        action="append",
+        default=[],
+        help="also keep the repositories of this environment (name or directory). Managed "
+        "environments are always considered; use this for anonymous environments",
+    )
+    gc_parser.add_argument(
+        "--dry-run", action="store_true", help="only show what would be removed"
+    )
+    arguments.add_common_arguments(gc_parser, ["yes_to_all"])
 
     # Show updates
     show_version_updates_parser = sp.add_parser(
@@ -655,6 +675,93 @@ def repo_update(args):
         spack.config.set("repos", scope_repos, args.scope)
 
 
+def _descriptors_in_use(extra_environments: List[str]) -> List[spack.repo.RepoDescriptor]:
+    """Descriptors of the current configuration, and of every managed environment and of the
+    given environments on top of it."""
+    config = spack.config.CONFIG
+    descriptors = list(
+        spack.repo.RepoDescriptors.from_config(
+            spack.repo.package_repository_lock(), config
+        ).values()
+    )
+
+    manifest_dirs = []
+    for name in ev.all_environment_names():
+        manifest_dirs.append(ev.root(name))
+    for env_name_or_dir in extra_environments:
+        if ev.exists(env_name_or_dir):
+            manifest_dirs.append(ev.root(env_name_or_dir))
+        elif ev.is_env_dir(env_name_or_dir):
+            manifest_dirs.append(os.path.abspath(env_name_or_dir))
+        else:
+            raise SpackError(f"No such environment: '{env_name_or_dir}'")
+
+    for manifest_dir in manifest_dirs:
+        try:
+            manifest = ev.environment.EnvironmentManifestFile(manifest_dir)
+            scope = manifest.env_config_scope
+            # Each environment is layered on top of the current configuration. If an environment
+            # is active, its repositories stay in the mix, which can only keep more clones.
+            scope.name = f"repo-gc:{scope.name}"
+            config.push_scope(scope, priority=spack.config.ConfigScopePriority.ENVIRONMENT)
+            try:
+                descriptors.extend(
+                    spack.repo.RepoDescriptors.from_config(
+                        spack.repo.package_repository_lock(), config
+                    ).values()
+                )
+            finally:
+                config.remove_scope(scope.name)
+        except Exception as e:
+            raise SpackError(
+                f"Cannot read the repositories of the environment in {manifest_dir}: {e}",
+                "Fix or remove that environment, so that its repositories are not removed.",
+            ) from e
+
+    return descriptors
+
+
+def repo_gc(args):
+    """remove clones of package repositories that are no longer used
+
+    Spack keeps one clone per remote URL and commit for git package repositories without an
+    explicit destination. A clone is in use while the configuration, a managed environment, or
+    an environment given with -e refers to its commit, either directly with ``commit:`` or
+    through the commit that a branch, a tag or the default branch was last resolved to.
+    Everything else in the package repositories directory is removed, including clones made by
+    older versions of Spack. A removed clone is cloned again the next time it is needed."""
+    descriptors = _descriptors_in_use(args.environment)
+    lock = spack.repo.package_repository_lock()
+
+    with spack.util.lock.WriteTransaction(lock):
+        unused = spack.repo.find_unused_package_repos(descriptors)
+        if not unused:
+            tty.msg("No unused package repositories to remove")
+            return
+
+        for path in unused.clones:
+            print(f"    {path}")
+        for path in unused.leftovers:
+            print(f"    {path} (interrupted clone)")
+        for path in unused.ref_files:
+            print(f"    {path} (unused ref)")
+
+        if args.dry_run:
+            tty.msg(f"{len(unused.clones)} clones would be removed")
+            return
+
+        if not args.yes_to_all and not tty.get_yes_or_no(
+            f"{len(unused.clones)} unused package repository clones will be removed. "
+            "Do you want to proceed?",
+            default=False,
+        ):
+            tty.msg("Aborting package repository garbage collection")
+            return
+
+        spack.repo.remove_unused_package_repos(unused)
+        tty.msg(f"Removed {len(unused.clones)} package repository clones")
+
+
 def repo_show_version_updates(args):
     """show version specs that were added between two commits"""
     # Get the repository by name or path
@@ -743,5 +850,6 @@ def repo(parser, args):
         "rm": repo_remove,
         "migrate": repo_migrate,
         "update": repo_update,
+        "gc": repo_gc,
         "show-version-updates": repo_show_version_updates,
     }[args.repo_command](args)

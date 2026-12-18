@@ -13,6 +13,7 @@ import spack.cmd.repo
 import spack.config
 import spack.environment as ev
 import spack.main
+import spack.paths
 import spack.repo
 import spack.repo_migrate
 from spack.error import SpackError
@@ -1049,3 +1050,76 @@ def test_repo_show_version_updates_excludes_git_versions(mock_git_package_change
         assert "diff-test@" in output
         assert "2.1.7" in output
         assert "2.1.8" in output
+
+
+def test_repo_gc(git, mutable_mock_env_path, tmp_path: pathlib.Path, monkeypatch):
+    """spack repo gc removes clones that neither the configuration nor an environment uses."""
+    root = tmp_path / "package_repos"
+    monkeypatch.setattr(spack.paths, "package_repos_path", str(root))
+
+    remote = tmp_path / "remote"
+    remote.mkdir()
+    spack.repo.create_repo(str(remote), "gc_ns")
+    (remote / "spack_repo" / "gc_ns" / "packages" / ".gitkeep").write_text("")
+
+    def remote_git(*args):
+        return git("-C", str(remote), *args, output=str).strip()
+
+    def commit(message):
+        (remote / "changes.txt").write_text(message)
+        remote_git("add", "-A")
+        remote_git(
+            "-c",
+            "user.name=Spack",
+            "-c",
+            "user.email=spack@example.com",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "--quiet",
+            "-m",
+            message,
+        )
+        return remote_git("rev-parse", "HEAD")
+
+    remote_git("init", "--quiet", "-b", "main")
+    first = commit("first")
+    spack.config.CONFIG.set(
+        "repos", {"gc": {"git": str(remote), "branch": "main", "paths": ["spack_repo/gc_ns"]}}
+    )
+
+    def clone_of(sha):
+        return str(root / spack.repo.clone_dir_name(str(remote), sha))
+
+    descriptor = spack.repo.RepoDescriptors.from_config(
+        spack.repo.package_repository_lock(), spack.config.CONFIG
+    )["gc"]
+    descriptor.initialize(fetch=True, git=git)
+    assert descriptor.destination == clone_of(first)
+
+    # The branch moves: update makes a second clone, the first one is now unused
+    second = commit("second")
+    repo("update", "gc")
+    assert os.path.isdir(clone_of(first)) and os.path.isdir(clone_of(second))
+
+    # ... unless an environment pins the first commit
+    ev.create("pinned")
+    manifest = pathlib.Path(ev.root("pinned")) / "spack.yaml"
+    manifest.write_text(
+        f"spack:\n  specs: []\n  repos:\n    gc:\n      git: {remote}\n      commit: {first}\n"
+        "      paths: [spack_repo/gc_ns]\n"
+    )
+    out = repo("gc", "--dry-run")
+    assert "No unused package repositories" in out
+    assert os.path.isdir(clone_of(first))
+
+    ev.read("pinned").destroy()
+
+    out = repo("gc", "--dry-run")
+    assert clone_of(first) in out and clone_of(second) not in out
+    assert os.path.isdir(clone_of(first))
+
+    repo("gc", "-y")
+    assert not os.path.exists(clone_of(first))
+    assert os.path.isdir(clone_of(second))
+    assert "No unused package repositories" in repo("gc", "-y")

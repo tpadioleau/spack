@@ -2646,6 +2646,19 @@ def sort_by_pkg_preference(
     return [v for v, _ in sorted(s, reverse=True, key=concretization_version_order)]
 
 
+def sort_by_minimal_version(
+    versions: Iterable[Union[GitVersion, StandardVersion]],
+) -> List[Union[GitVersion, StandardVersion]]:
+    """Sorts versions for minimal version selection: oldest finite, stable release first.
+    Git versions, develop-like versions and pre-releases come after all regular releases.
+    The ``preferred`` attribute of ``package.py`` is ignored. No duplicates in the output.
+    """
+    return sorted(
+        dedupe(versions),
+        key=lambda v: (isinstance(v, GitVersion), v.isdevelop(), v.is_prerelease(), v),
+    )
+
+
 def concretization_version_order(
     version_info: Tuple[Union[GitVersion, StandardVersion], dict],
 ) -> Tuple[bool, bool, bool, bool, Union[GitVersion, StandardVersion]]:

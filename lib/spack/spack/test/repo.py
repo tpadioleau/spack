@@ -974,3 +974,209 @@ def test_unknownpkgerror_match_fails():
 def test_unknownpkgerror_str_repo():
     """Ensure reasonable error message when repo is a string."""
     assert "not found in repository" in str(spack.repo.UnknownPackageError("pkg_a", "my_repo"))
+
+
+class _GitRemote:
+    """A local git repository holding a Spack package repository, used as a remote."""
+
+    def __init__(self, git: spack.util.executable.Executable, path: pathlib.Path):
+        self.git = git
+        self.path = path
+        path.mkdir()
+        spack.repo.create_repo(str(path), "remote_ns")
+        # git does not track empty directories
+        (path / "spack_repo" / "remote_ns" / "packages" / ".gitkeep").write_text("")
+        with open(path / "spack-repo-index.yaml", "w", encoding="utf-8") as f:
+            f.write("repo_index:\n  paths:\n  - spack_repo/remote_ns\n")
+        self("init", "--quiet", "-b", "main")
+        self("config", "user.email", "spack@example.com")
+        self("config", "user.name", "Spack")
+        self("config", "commit.gpgsign", "false")
+        self("config", "tag.gpgsign", "false")
+        self.commit("initial")
+
+    def __call__(self, *args) -> str:
+        return self.git("-C", str(self.path), *args, output=str).strip()
+
+    def commit(self, message: str) -> str:
+        with open(self.path / "changes.txt", "a", encoding="utf-8") as f:
+            f.write(message + "\n")
+        self("add", "-A")
+        self("commit", "--quiet", "-m", message)
+        return self("rev-parse", "HEAD")
+
+
+@pytest.fixture
+def git_remote(git, tmp_path: pathlib.Path):
+    return _GitRemote(git, tmp_path / "remote")
+
+
+def _managed_descriptor(remote: _GitRemote, root: pathlib.Path, **ref):
+    return spack.repo.RemoteRepoDescriptor(
+        name="remote",
+        repository=str(remote.path),
+        branch=ref.get("branch"),
+        tag=ref.get("tag"),
+        commit=ref.get("commit"),
+        destination=None,
+        relative_paths=None,
+        lock=spack.util.lock.Lock(str(root.parent / "repos.lock"), enable=False),
+        root=str(root),
+    )
+
+
+def test_parse_config_descriptor_without_destination_is_managed(tmp_path: pathlib.Path):
+    descriptor = spack.repo.parse_config_descriptor(
+        name="name",
+        descriptor={"git": "https://example.com/repo.git", "branch": "main"},
+        lock=spack.util.lock.Lock(str(tmp_path / "x"), enable=False),
+    )
+    assert isinstance(descriptor, spack.repo.RemoteRepoDescriptor)
+    assert descriptor.managed
+    assert descriptor.root == spack.paths.package_repos_path
+    # The branch was never resolved to a commit, so there is no clone yet
+    assert descriptor.destination is None
+    assert not descriptor.fetched()
+
+
+def test_managed_clone_dir_depends_on_url_and_commit():
+    a, b = "a" * 40, "b" * 40
+    names = {
+        spack.repo.clone_dir_name("https://example.com/x.git", a),
+        spack.repo.clone_dir_name("https://example.com/x.git", b),
+        spack.repo.clone_dir_name("https://example.com/y.git", a),
+    }
+    assert len(names) == 3
+    assert spack.repo.clone_dir_name("u", a.upper()) == spack.repo.clone_dir_name("u", a)
+
+
+def test_managed_repo_clones_per_commit(git_remote: _GitRemote, tmp_path: pathlib.Path):
+    """A branch is resolved once and pinned, and update makes a new clone when it moved."""
+    root = tmp_path / "package_repos"
+    cache = spack.util.file_cache.FileCache(str(tmp_path / "cache"))
+    first = git_remote("rev-parse", "HEAD")
+
+    descriptor = _managed_descriptor(git_remote, root, branch="main")
+    repo_path, errors = spack.repo.RepoDescriptors({"remote": descriptor}).construct(
+        cache=cache, find_git=lambda: git_remote.git
+    )
+    assert not errors, errors
+    first_clone = root / spack.repo.clone_dir_name(str(git_remote.path), first)
+    assert descriptor.destination == str(first_clone)
+    assert descriptor.get_commit(git_remote.git) == first
+    assert [r.namespace for r in repo_path.repos] == ["remote_ns"]
+
+    # Another instance finds the clone without fetching, and keeps it after the branch moved
+    second = git_remote.commit("second")
+    other = _managed_descriptor(git_remote, root, branch="main")
+    _, errors = spack.repo.RepoDescriptors({"remote": other}).construct(cache=cache, fetch=False)
+    assert not errors, errors
+    assert other.destination == str(first_clone)
+
+    # Update clones the new commit next to the old one
+    other.update(git=git_remote.git)
+    second_clone = root / spack.repo.clone_dir_name(str(git_remote.path), second)
+    assert other.destination == str(second_clone)
+    assert other.get_commit(git_remote.git) == second
+    assert (first_clone / ".git").exists()
+    assert _managed_descriptor(git_remote, root, branch="main").destination == str(second_clone)
+
+    # Updating again without changes does not clone anything
+    before = sorted(os.listdir(root))
+    other.update(git=git_remote.git)
+    assert sorted(os.listdir(root)) == before
+
+    # A pinned commit, full or abbreviated, shares the clone of that commit
+    pinned = _managed_descriptor(git_remote, root, commit=first)
+    assert pinned.destination == str(first_clone) and pinned.fetched()
+    abbreviated = _managed_descriptor(git_remote, root, commit=first[:10])
+    assert abbreviated.destination is None
+    abbreviated.initialize(fetch=True, git=git_remote.git)
+    assert not abbreviated.error, abbreviated.error
+    assert abbreviated.destination == str(first_clone)
+
+    # The default branch and an annotated tag resolve to their commits
+    git_remote("tag", "-a", "v1.0", "-m", "v1.0", first)
+    tag = _managed_descriptor(git_remote, root, tag="v1.0")
+    tag.initialize(fetch=True, git=git_remote.git)
+    assert not tag.error, tag.error
+    assert tag.destination == str(first_clone)
+    head = _managed_descriptor(git_remote, root)
+    head.initialize(fetch=True, git=git_remote.git)
+    assert head.destination == str(second_clone)
+
+    # No temporary directory is left behind
+    assert not [e for e in os.listdir(root) if e.startswith(spack.repo.PACKAGE_REPOS_TMP_PREFIX)]
+
+
+def test_managed_repo_unknown_ref(git_remote: _GitRemote, tmp_path: pathlib.Path):
+    descriptor = _managed_descriptor(git_remote, tmp_path / "root", branch="nope")
+    descriptor.initialize(fetch=True, git=git_remote.git)
+    assert descriptor.error == f"Unable to locate branch 'nope' in {git_remote.path}"
+    assert descriptor.destination is None
+    errors = descriptor.construct(cache=spack.util.file_cache.FileCache(str(tmp_path / "c")))
+    assert list(errors) == [str(git_remote.path)]
+
+
+def test_find_unused_package_repos(git_remote: _GitRemote, tmp_path: pathlib.Path):
+    root = tmp_path / "package_repos"
+    first = git_remote("rev-parse", "HEAD")
+
+    tracking = _managed_descriptor(git_remote, root, branch="main")
+    tracking.initialize(fetch=True, git=git_remote.git)
+    first_clone = tracking.destination
+    second = git_remote.commit("second")
+    tracking.update(git=git_remote.git)
+    second_clone = tracking.destination
+    tag_descriptor = _managed_descriptor(git_remote, root, tag="v1")
+    git_remote("tag", "v1", first)
+    tag_descriptor.initialize(fetch=True, git=git_remote.git)
+
+    # Things the collector must leave alone, and things it must remove
+    (root / "legacy1").mkdir()  # a clone of an older Spack
+    (root / "explicit").mkdir()  # an explicit destination inside the root
+    (root / ".tmp-interrupted").mkdir()
+    (root / ".spack-package-repos-migration-lock").write_text("")
+    explicit = spack.repo.RemoteRepoDescriptor(
+        name="explicit",
+        repository="https://example.com/x.git",
+        branch=None,
+        tag=None,
+        commit=None,
+        destination=str(root / "explicit" / "sub"),
+        relative_paths=None,
+        lock=spack.util.lock.Lock(str(tmp_path / "x"), enable=False),
+    )
+    local = spack.repo.LocalRepoDescriptor("local", str(tmp_path))
+
+    # Only the branch is in use: the tag's ref and the first clone are unused
+    unused = spack.repo.find_unused_package_repos([tracking, explicit, local], root=str(root))
+    assert unused.clones == sorted([first_clone, str(root / "legacy1")])
+    assert unused.ref_files == [tag_descriptor.ref_file()]
+    assert unused.leftovers == [str(root / ".tmp-interrupted")]
+
+    # A pinned commit keeps its clone
+    pinned = _managed_descriptor(git_remote, root, commit=first)
+    unused = spack.repo.find_unused_package_repos([tracking, pinned], root=str(root))
+    assert first_clone not in unused.clones
+
+    spack.repo.remove_unused_package_repos(
+        spack.repo.find_unused_package_repos([tracking], root=str(root))
+    )
+    assert sorted(os.listdir(root)) == sorted(
+        [
+            os.path.basename(second_clone),
+            spack.repo.PACKAGE_REPOS_REFS_DIR,
+            ".spack-package-repos-migration-lock",
+        ]
+    )
+    assert os.listdir(root / spack.repo.PACKAGE_REPOS_REFS_DIR) == [
+        os.path.basename(tracking.ref_file())
+    ]
+    assert second == _managed_descriptor(git_remote, root, branch="main").resolved_commit()
+
+    # A removed clone is cloned again when it is needed
+    tag_descriptor = _managed_descriptor(git_remote, root, tag="v1")
+    assert not tag_descriptor.fetched()
+    tag_descriptor.initialize(fetch=True, git=git_remote.git)
+    assert tag_descriptor.destination == first_clone and tag_descriptor.fetched()

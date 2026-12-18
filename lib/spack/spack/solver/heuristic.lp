@@ -31,6 +31,7 @@
 #heuristic attr("version", node(PackageID, Package), Version). [30, init]
 #heuristic attr("version", node(PackageID, Package), Version). [-1, sign]
 #heuristic attr("version", node(PackageID, Package), Version) : pkg_fact(Package, version_declared(Version, 0)), attr("node", node(PackageID, Package)). [ 1@2, sign]
+#heuristic attr("version", node(PackageID, Package), Version) : pkg_fact(Package, version_declared_minimal(Version, 0)), minimal_version_selection(node(PackageID, Package)). [ 1@3, sign]
 
 % Use default targets
 #heuristic attr("node_target", node(PackageID, Package), Target). [-1, sign]

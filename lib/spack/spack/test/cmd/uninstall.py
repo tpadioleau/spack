@@ -3,9 +3,14 @@
 # SPDX-License-Identifier: (Apache-2.0 OR MIT)
 
 
+import os
+
 import pytest
 
 import spack.cmd.uninstall
+import spack.concretize
+import spack.installer
+import spack.repo
 import spack.environment
 import spack.llnl.util.tty as tty
 import spack.store
@@ -382,3 +387,32 @@ class TestUninstallFromEnv:
                 if concrete.name == "diamond-link-bottom"
             )
             assert not dtdiamondbottom.installed
+@pytest.mark.parametrize("command", [["uninstall", "-y"], ["gc", "-y"]])
+def test_uninstall_specs_from_unregistered_repository(
+    command, repo_builder, mock_fetch, install_mockery
+):
+    """Specs installed from a repository that is no longer configured (e.g. a repo that was
+    only registered in an environment that has since been removed) can still be uninstalled.
+    """
+    repo_builder.add_package("pkg-z")
+    repo_builder.add_package("pkg-y", dependencies=[("pkg-z", None, None)])
+
+    with spack.repo.use_repositories(repo_builder.root, override=False):
+        spec = spack.concretize.concretize_one("pkg-y")
+        spack.installer.PackageInstaller([spec.package], fake=True, explicit=True).install()
+        if command[0] == "gc":
+            spack.store.STORE.db.mark(spec, "explicit", False)
+
+    hashes = [s.dag_hash() for s in spec.traverse()]
+    prefixes = [s.prefix for s in spec.traverse()]
+    assert all(os.path.isdir(p) for p in prefixes)
+
+    # The namespace of the specs is not known anymore
+    with pytest.raises(spack.repo.UnknownNamespaceError):
+        spack.repo.PATH.get_repo(repo_builder.namespace)
+
+    args = command[1:] + ([f"/{h}" for h in hashes] if command[0] == "uninstall" else [])
+    SpackCommand(command[0])(*args)
+
+    assert not any(os.path.isdir(p) for p in prefixes)
+    assert not any(spack.store.STORE.db.query_local(f"/{h}") for h in hashes)

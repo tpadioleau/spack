@@ -2876,6 +2876,7 @@ complete -c spack -n '__fish_spack_using_command_pos 0 repo' -f -a remove -d 're
 complete -c spack -n '__fish_spack_using_command_pos 0 repo' -f -a rm -d 'remove a repository from Spack'"'"'s configuration'
 complete -c spack -n '__fish_spack_using_command_pos 0 repo' -f -a migrate -d 'migrate a package repository to the latest Package API'
 complete -c spack -n '__fish_spack_using_command_pos 0 repo' -f -a update -d 'update one or more package repositories'
+complete -c spack -n '__fish_spack_using_command_pos 0 repo' -f -a gc -d 'remove clones of package repositories that are no longer used'
 complete -c spack -n '__fish_spack_using_command_pos 0 repo' -f -a show-version-updates -d 'show version specs that were added between two commits'
 complete -c spack -n '__fish_spack_using_command repo' -s h -l help -f -a help
 complete -c spack -n '__fish_spack_using_command repo' -s h -l help -d 'show this help message and exit'
@@ -2983,6 +2984,17 @@ complete -c spack -n '__fish_spack_using_command repo update' -l tag -s t -r -f 
 complete -c spack -n '__fish_spack_using_command repo update' -l tag -s t -r -d 'name of a tag to change to'
 complete -c spack -n '__fish_spack_using_command repo update' -l commit -s c -r -f -a commit
 complete -c spack -n '__fish_spack_using_command repo update' -l commit -s c -r -d 'name of a commit to change to'
+
+# spack repo gc
+set -g __fish_spack_optspecs_spack_repo_gc h/help e/environment= dry-run y/yes-to-all
+complete -c spack -n '__fish_spack_using_command repo gc' -s h -l help -f -a help
+complete -c spack -n '__fish_spack_using_command repo gc' -s h -l help -d 'show this help message and exit'
+complete -c spack -n '__fish_spack_using_command repo gc' -s e -l environment -r -f -a environment
+complete -c spack -n '__fish_spack_using_command repo gc' -s e -l environment -r -d 'also keep the repositories of this environment (name or directory). Managed environments are always considered; use this for anonymous environments'
+complete -c spack -n '__fish_spack_using_command repo gc' -l dry-run -f -a dry_run
+complete -c spack -n '__fish_spack_using_command repo gc' -l dry-run -d 'only show what would be removed'
+complete -c spack -n '__fish_spack_using_command repo gc' -s y -l yes-to-all -f -a yes_to_all
+complete -c spack -n '__fish_spack_using_command repo gc' -s y -l yes-to-all -d 'assume "yes" is the answer to every confirmation request'
 
 # spack repo show-version-updates
 set -g __fish_spack_optspecs_spack_repo_show_version_updates h/help no-manual-packages no-git-versions only-redistributable
