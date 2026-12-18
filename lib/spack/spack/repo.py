@@ -17,6 +17,7 @@ import re
 import shutil
 import stat
 import sys
+import tempfile
 import traceback
 import types
 import uuid
@@ -27,9 +28,11 @@ from typing import (
     Callable,
     Dict,
     Generator,
+    Iterable,
     Iterator,
     List,
     Mapping,
+    NamedTuple,
     Optional,
     Set,
     Tuple,
@@ -56,6 +59,7 @@ import spack.util.hash
 import spack.util.lock
 import spack.util.naming as nm
 import spack.util.path
+import spack.util.spack_json as sjson
 import spack.util.spack_yaml as syaml
 from spack.llnl.util.filesystem import working_dir
 from spack.llnl.util.lang import Singleton, memoized
@@ -1690,6 +1694,147 @@ def from_path(path: str) -> Repo:
 MaybeExecutable = Optional[spack.util.executable.Executable]
 
 
+#: Directory, under the package repositories root, with one file per git ref that records the
+#: commit the ref was last resolved to
+PACKAGE_REPOS_REFS_DIR = ".refs"
+
+#: Prefix of the temporary directories that clones are made in before they are complete
+PACKAGE_REPOS_TMP_PREFIX = ".tmp-"
+
+_FULL_COMMIT_SHA = re.compile(r"^(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})$")
+
+
+def is_full_commit_sha(revision: str) -> bool:
+    """Whether ``revision`` is a full SHA-1 or SHA-256 commit hash."""
+    return bool(_FULL_COMMIT_SHA.match(revision))
+
+
+def clone_dir_name(repository: str, commit: str) -> str:
+    """Name of the directory holding the clone of ``repository`` checked out at ``commit``."""
+    return spack.util.hash.b32_hash(f"{repository}\n{commit.lower()}")[:16]
+
+
+def ref_file_name(repository: str, kind: str, name: str) -> str:
+    """Name of the file recording the commit of a git ref of ``repository``."""
+    return spack.util.hash.b32_hash(f"{repository}\n{kind}\n{name}")[:16] + ".json"
+
+
+def _read_ref_file(path: str, repository: str, kind: str, name: str) -> Optional[str]:
+    try:
+        with open(path, encoding="utf-8") as f:
+            data = sjson.load(f)
+    except (OSError, ValueError, sjson.SpackJSONError):
+        return None
+    if (
+        not isinstance(data, dict)
+        or data.get("git") != repository
+        or data.get("ref") != f"{kind}:{name}"
+        or not isinstance(data.get("commit"), str)
+        or not is_full_commit_sha(data["commit"])
+    ):
+        return None
+    return data["commit"].lower()
+
+
+def _write_ref_file(path: str, repository: str, kind: str, name: str, commit: str) -> None:
+    fs.mkdirp(os.path.dirname(path))
+    tmp = f"{path}.{os.getpid()}.tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        sjson.dump({"git": repository, "ref": f"{kind}:{name}", "commit": commit}, f)
+    os.replace(tmp, path)
+
+
+class UnusedPackageRepos(NamedTuple):
+    #: clone directories that no descriptor refers to
+    clones: List[str]
+    #: ref files that no descriptor refers to
+    ref_files: List[str]
+    #: temporary directories left behind by interrupted clones
+    leftovers: List[str]
+
+    def __bool__(self) -> bool:
+        return bool(self.clones or self.ref_files or self.leftovers)
+
+
+def find_unused_package_repos(
+    descriptors: Iterable["RepoDescriptor"], root: Optional[str] = None
+) -> UnusedPackageRepos:
+    """Find what, under the package repositories root, none of ``descriptors`` uses: clones of
+    commits that are not configured, or that no configured ref points to any longer, the files
+    recording the commits of refs that are no longer configured, and temporary directories of
+    interrupted clones. Clones at an explicit ``destination`` inside the root are kept.
+
+    Call this while holding the package repository lock for writing, so that no clone is in
+    progress."""
+    root = root if root is not None else spack.paths.package_repos_path
+    real_root = os.path.realpath(root)
+    used_entries = set()
+    used_ref_files = set()
+
+    for descriptor in descriptors:
+        if not isinstance(descriptor, RemoteRepoDescriptor):
+            continue
+
+        if descriptor.managed and os.path.realpath(descriptor.root) == real_root:
+            destination = descriptor.destination
+            ref_file = descriptor.ref_file()
+            if ref_file is not None:
+                used_ref_files.add(os.path.basename(ref_file))
+        else:
+            destination = descriptor.destination
+
+        if destination is None:
+            continue
+
+        # Keep the top-level entry of the root that contains the destination
+        relative = os.path.relpath(os.path.realpath(destination), real_root)
+        if (
+            relative != os.curdir
+            and not relative.startswith(os.pardir)
+            and not os.path.isabs(relative)
+        ):
+            used_entries.add(relative.split(os.sep)[0])
+
+    clones: List[str] = []
+    leftovers: List[str] = []
+    try:
+        entries = sorted(os.listdir(root))
+    except OSError:
+        entries = []
+    for entry in entries:
+        path = os.path.join(root, entry)
+        if entry.startswith(PACKAGE_REPOS_TMP_PREFIX):
+            leftovers.append(path)
+        elif entry.startswith(".") or entry in used_entries:
+            # hidden entries belong to Spack (refs, locks, migration staging)
+            continue
+        elif os.path.isdir(path) and not os.path.islink(path):
+            clones.append(path)
+
+    ref_files: List[str] = []
+    refs_dir = os.path.join(root, PACKAGE_REPOS_REFS_DIR)
+    try:
+        ref_entries = sorted(os.listdir(refs_dir))
+    except OSError:
+        ref_entries = []
+    for entry in ref_entries:
+        if entry not in used_ref_files:
+            ref_files.append(os.path.join(refs_dir, entry))
+
+    return UnusedPackageRepos(clones=clones, ref_files=ref_files, leftovers=leftovers)
+
+
+def remove_unused_package_repos(unused: UnusedPackageRepos) -> None:
+    """Remove what ``find_unused_package_repos`` found."""
+    for path in unused.ref_files:
+        try:
+            os.unlink(path)
+        except FileNotFoundError:
+            pass
+    for path in unused.leftovers + unused.clones:
+        shutil.rmtree(path, ignore_errors=True)
+
+
 class RepoDescriptor:
     """Abstract base class for repository data."""
 
@@ -1732,6 +1877,17 @@ class LocalRepoDescriptor(RepoDescriptor):
 
 
 class RemoteRepoDescriptor(RepoDescriptor):
+    """A package repository in a git repository.
+
+    Without an explicit ``destination``, the repository is *managed*: every commit of every
+    remote gets its own clone under the package repositories root, in a directory named by the
+    hash of the remote URL and the commit. Clones are never modified once they are complete:
+    when a branch, a tag or the default branch moves, ``update()`` makes a new clone and records
+    which commit the ref now points to. Clones that nothing refers to any longer are removed by
+    ``spack repo gc``.
+
+    With an explicit ``destination``, the repository is cloned there and updated in place."""
+
     def __init__(
         self,
         *,
@@ -1740,25 +1896,84 @@ class RemoteRepoDescriptor(RepoDescriptor):
         branch: Optional[str],
         commit: Optional[str],
         tag: Optional[str],
-        destination: str,
+        destination: Optional[str],
         relative_paths: Optional[List[str]],
         lock: spack.util.lock.Lock,
+        root: Optional[str] = None,
     ) -> None:
         super().__init__(name)
         self.repository = repository
         self.branch = branch
         self.commit = commit
         self.tag = tag
-        self.destination = destination
+        self._destination = destination
+        #: Root of the managed clones, used only without an explicit destination
+        self.root = root if root is not None else spack.paths.package_repos_path
         self.relative_paths = relative_paths
         self.error: Optional[str] = None
         self.write_transaction = spack.util.lock.WriteTransaction(lock)
         self.read_transaction = spack.util.lock.ReadTransaction(lock)
+        #: Last known (ref, commit) pair, so the ref file is not read again on each access
+        self._resolved: Optional[Tuple[Tuple[str, str], str]] = None
+
+    @property
+    def managed(self) -> bool:
+        """Whether Spack picks the destination, as one clone per remote URL and commit."""
+        return self._destination is None
+
+    @property
+    def ref(self) -> Tuple[str, str]:
+        """The configured git ref, as a (kind, name) pair."""
+        if self.commit:
+            return ("commit", self.commit)
+        if self.tag:
+            return ("tag", self.tag)
+        if self.branch:
+            return ("branch", self.branch)
+        return ("head", "HEAD")
+
+    @property
+    def destination(self) -> Optional[str]:
+        """Directory of the clone. For a managed repository whose ref has not been resolved to a
+        commit yet, this is None."""
+        if self._destination is not None:
+            return self._destination
+        commit = self.resolved_commit()
+        if commit is None:
+            return None
+        return os.path.join(self.root, clone_dir_name(self.repository, commit))
+
+    @destination.setter
+    def destination(self, value: Optional[str]) -> None:
+        self._destination = value
+
+    def ref_file(self) -> Optional[str]:
+        """Path of the file that records the commit of the configured ref, or None if the ref is
+        a full commit sha, which needs no such file."""
+        kind, name = self.ref
+        if kind == "commit" and is_full_commit_sha(name):
+            return None
+        return os.path.join(
+            self.root, PACKAGE_REPOS_REFS_DIR, ref_file_name(self.repository, kind, name)
+        )
+
+    def resolved_commit(self) -> Optional[str]:
+        """Commit the configured ref was last resolved to, without network access."""
+        kind, name = self.ref
+        if kind == "commit" and is_full_commit_sha(name):
+            return name.lower()
+        if self._resolved is not None and self._resolved[0] == (kind, name):
+            return self._resolved[1]
+        commit = _read_ref_file(self.ref_file(), self.repository, kind, name)  # type: ignore
+        if commit is not None:
+            self._resolved = ((kind, name), commit)
+        return commit
 
     def _fetched(self) -> bool:
         """Check if the repository has been fetched by looking for the .git
         directory or file (when a submodule)."""
-        return os.path.exists(os.path.join(self.destination, ".git"))
+        destination = self.destination
+        return destination is not None and os.path.exists(os.path.join(destination, ".git"))
 
     def fetched(self) -> bool:
         with self.read_transaction:
@@ -1781,6 +1996,10 @@ class RemoteRepoDescriptor(RepoDescriptor):
         remote: str = "origin",
         depth: Optional[int] = None,
     ) -> None:
+        if self.managed:
+            self._clone_managed(git, update=update)
+            return
+
         with self.write_transaction:
             try:
                 with fs.working_dir(self.destination, create=True):
@@ -1862,6 +2081,103 @@ class RemoteRepoDescriptor(RepoDescriptor):
 
             self.read_index_file()
 
+    def _clone_managed(self, git: spack.util.executable.Executable, update: bool) -> None:
+        """Make sure a clone of the commit the configured ref points to exists. The ref is
+        resolved against the remote the first time, and again on update. A commit that has no
+        clone yet gets a new one; existing clones are never modified."""
+        with self.write_transaction:
+            try:
+                kind, name = self.ref
+                # Another process may have cloned while we were waiting for the lock. A commit
+                # never moves, so there is nothing to update for it either.
+                self._resolved = None
+                if (not update or kind == "commit") and self._fetched():
+                    self.read_index_file()
+                    return
+
+                commit = self._resolve_remote_ref(git)
+                if self.error:
+                    return
+
+                if commit is None:
+                    # An abbreviated commit: only a fetch can tell which commit it is
+                    commit = self._clone_commit(git, name)
+                elif not os.path.exists(
+                    os.path.join(self.root, clone_dir_name(self.repository, commit), ".git")
+                ):
+                    self._clone_commit(git, commit)
+
+                ref_file = self.ref_file()
+                if ref_file is not None:
+                    _write_ref_file(ref_file, self.repository, kind, name, commit)
+                self._resolved = ((kind, name), commit)
+
+            except (spack.util.executable.ProcessError, OSError) as e:
+                tty.debug(f"Failed to {'update' if update else 'clone'} {self.repository}: {e}")
+                self.error = f"Failed to {'update' if update else 'clone'} repository {self.name}"
+                return
+
+            self.read_index_file()
+
+    def _resolve_remote_ref(self, git: spack.util.executable.Executable) -> Optional[str]:
+        """Ask the remote which commit the configured ref points to. Returns None for an
+        abbreviated commit, which the remote cannot resolve, and sets ``self.error`` if the ref
+        does not exist."""
+        kind, name = self.ref
+        if kind == "commit":
+            return name.lower() if is_full_commit_sha(name) else None
+
+        if kind == "tag":
+            # The peeled ref (^{}) is the commit of an annotated tag
+            wanted = [f"refs/tags/{name}^{{}}", f"refs/tags/{name}"]
+        elif kind == "branch":
+            wanted = [f"refs/heads/{name}"]
+        else:
+            wanted = ["HEAD"]
+
+        output = git("ls-remote", self.repository, *wanted, output=str)
+        refs: Dict[str, str] = {}
+        for line in output.splitlines():
+            parts = line.split()
+            if len(parts) == 2:
+                refs[parts[1]] = parts[0]
+
+        for ref in wanted:
+            if ref in refs:
+                return refs[ref].lower()
+
+        self.error = (
+            f"Unable to locate HEAD for {self.repository}"
+            if kind == "head"
+            else f"Unable to locate {kind} '{name}' in {self.repository}"
+        )
+        return None
+
+    def _clone_commit(self, git: spack.util.executable.Executable, revision: str) -> str:
+        """Clone ``revision`` into a temporary directory, then move it to the directory named
+        after its full commit sha, so that a clone is either complete or absent. Returns the
+        full commit sha."""
+        fs.mkdirp(self.root)
+        tmp: Optional[str] = tempfile.mkdtemp(prefix=PACKAGE_REPOS_TMP_PREFIX, dir=self.root)
+        try:
+            with fs.working_dir(tmp):  # type: ignore[arg-type]
+                spack.util.git.init_git_repo(self.repository, remote="origin", git_exe=git)
+                spack.util.git.pull_checkout_commit(
+                    revision, remote="origin", depth=2, git_exe=git
+                )
+                commit = git("rev-parse", "HEAD", output=str).strip().lower()
+
+            destination = os.path.join(self.root, clone_dir_name(self.repository, commit))
+            if not os.path.exists(os.path.join(destination, ".git")):
+                if os.path.lexists(destination):  # leftover of an interrupted removal
+                    shutil.rmtree(destination)
+                os.rename(tmp, destination)  # type: ignore[arg-type]
+                tmp = None
+            return commit
+        finally:
+            if tmp is not None:
+                shutil.rmtree(tmp, ignore_errors=True)
+
     def update(self, git: MaybeExecutable = None, remote: str = "origin") -> None:
         if git is None:
             raise RepoError("Git executable not found")
@@ -1888,10 +2204,11 @@ class RemoteRepoDescriptor(RepoDescriptor):
         self._clone_or_pull(git)
 
     def read_index_file(self) -> None:
-        if self.relative_paths is not None:
+        destination = self.destination
+        if self.relative_paths is not None or destination is None:
             return
 
-        repo_index_file = os.path.join(self.destination, SPACK_REPO_INDEX_FILE_NAME)
+        repo_index_file = os.path.join(destination, SPACK_REPO_INDEX_FILE_NAME)
         try:
             with open(repo_index_file, encoding="utf-8") as f:
                 index_data = syaml.load(f)
@@ -1923,17 +2240,20 @@ class RemoteRepoDescriptor(RepoDescriptor):
     def construct(
         self, cache: spack.util.file_cache.FileCache, overrides: Optional[Dict[str, Any]] = None
     ) -> Dict[str, Union[Repo, Exception]]:
+        destination = self.destination
         if self.error:
-            return {self.destination: Exception(self.error)}
+            return {destination or self.repository: Exception(self.error)}
+
+        # A managed repository that was never cloned
+        if destination is None:
+            return {}
 
         repos: Dict[str, Union[Repo, Exception]] = {}
         for subpath in self.relative_paths or []:
             if os.path.isabs(subpath):
-                repos[self.destination] = Exception(
-                    f"Repository subpath '{subpath}' must be relative"
-                )
+                repos[destination] = Exception(f"Repository subpath '{subpath}' must be relative")
                 continue
-            path = os.path.join(self.destination, subpath)
+            path = os.path.join(destination, subpath)
             try:
                 repos[path] = Repo(path, cache=cache, overrides=overrides)
             except RepoError as e:
@@ -2064,12 +2384,9 @@ def parse_config_descriptor(
     repository = descriptor["git"]
     assert isinstance(repository, str), "Package repository git URL must be a string"
 
+    # Without a destination, Spack manages one clone per remote URL and commit
     destination = descriptor.get("destination", None)
-
-    if destination is None:  # use a default destination
-        dir_name = spack.util.hash.b32_hash(repository)[-7:]
-        destination = os.path.join(spack.paths.package_repos_path, dir_name)
-    else:
+    if destination is not None:
         destination = spack.util.path.canonicalize_path(destination)
 
     return RemoteRepoDescriptor(

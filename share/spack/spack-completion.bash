@@ -1811,7 +1811,7 @@ _spack_repo() {
     then
         SPACK_COMPREPLY="-h --help"
     else
-        SPACK_COMPREPLY="create list ls add set remove rm migrate update show-version-updates"
+        SPACK_COMPREPLY="create list ls add set remove rm migrate update gc show-version-updates"
     fi
 }
 
@@ -1884,6 +1884,10 @@ _spack_repo_update() {
     else
         SPACK_COMPREPLY=""
     fi
+}
+
+_spack_repo_gc() {
+    SPACK_COMPREPLY="-h --help -e --environment --dry-run -y --yes-to-all"
 }
 
 _spack_repo_show_version_updates() {

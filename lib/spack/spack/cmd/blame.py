@@ -154,8 +154,9 @@ def package_repo_root(path: Union[str, pathlib.Path]) -> Optional[pathlib.Path]:
     prefix: Optional[pathlib.Path] = None
     for _, desc in descriptors.items():
         # Handle the remote case, whose destination is by definition the git root
-        if hasattr(desc, "destination"):
-            repo_dest = pathlib.Path(desc.destination)
+        destination = getattr(desc, "destination", None)
+        if destination is not None:
+            repo_dest = pathlib.Path(destination)
             if (repo_dest / ".git").exists():
                 prefix = repo_dest
 
